@@ -4,6 +4,12 @@
 > NÃO é carregado automaticamente: consultar só quando precisar do
 > contexto de uma Manutenção antiga (`grep -n "#<N>" HISTORICO.md`).
 
+### [2026-12-06] — Manutenção #94 — parsers de conciliação bancária leem PDFs reais
+- Commit: `5cd5b2d` · URL: https://uidcore.uidsoftware.com.br/ · Sentinel: APROVADO (152 testes, 4/4 parsers validados contra PDFs reais)
+- O que mudou: fix nos parsers de conciliação bancária (financeiro) para ler PDFs reais de extrato, em vez de formato simulado/mock
+- CI/CD: GitHub Actions run 47623075682, sucesso. Container `uidcore-backend-1` recriado e saudável (`/admin/` → 302, imagem buildada no mesmo horário do push)
+- Observação: havia mudanças não commitadas no working tree da VPS (serializers de clientes/fornecedores, Especificacao_Hotfix.md, testes novos) fora do escopo deste commit — não tocadas pelo Pilot, seguem pendentes para o próximo ciclo
+
 ### [2026-11-03] — Manutenção #92 — Profissional FK Colaborador (Agenda) + vagas em perform_update + campo canal (Compromisso)
 
 **Contexto:** manutenção de backend+frontend no módulo Agendamento + RH —
