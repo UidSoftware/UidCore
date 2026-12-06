@@ -831,8 +831,8 @@ from .serializers import (
     ConciliacaoExtratoSerializer, ItemConciliacaoSerializer,
     PadraoSeguroConciliacaoSerializer,
 )
-from .parsers import extrair_texto_pdf, get_parser
-from .conciliacao_service import criar_conciliacao
+from .parsers import extrair_texto_pdf
+from .conciliacao_service import processar_extrato
 
 
 class ConciliacaoViewSet(ReadOnlyModelViewSet):
@@ -887,24 +887,16 @@ class ConciliacaoViewSet(ReadOnlyModelViewSet):
                 pass
 
         try:
-            parser = get_parser(conta.nome)
+            conc = processar_extrato(
+                conta=conta,
+                texto=texto,
+                periodo=periodo,
+                arquivo_nome=arquivo.name,
+                created_by=request.user,
+                auto=auto,
+            )
         except ValueError as e:
             return Response({'erro': str(e)}, status=status.HTTP_400_BAD_REQUEST)
-
-        transacoes_banco = parser(texto, ano=periodo.year)
-        transacoes_banco = [
-            t for t in transacoes_banco
-            if t['data'].year == periodo.year and t['data'].month == periodo.month
-        ]
-
-        conc = criar_conciliacao(
-            conta=conta,
-            transacoes_banco=transacoes_banco,
-            periodo=periodo,
-            arquivo_nome=arquivo.name,
-            created_by=request.user,
-            auto=auto,
-        )
 
         return Response(
             ConciliacaoExtratoSerializer(conc).data,

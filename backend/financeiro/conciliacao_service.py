@@ -19,29 +19,39 @@ from .models import (
     Aporte, Categoria, ConciliacaoExtrato, Despesa,
     ItemConciliacao, LivroCaixa, PadraoSeguroConciliacao, Receita,
 )
+from .parsers import parse_c6_fatura, get_parser
 
 
 def _noop(_mensagem):
     return None
 
 
-def executar_matching(conta, transacoes_banco, periodo):
+def executar_matching(conta, transacoes_banco, periodo, janela=None):
     """Camada 1: bate LivroCaixa por data (+-1 dia) + valor + tipo.
 
     Args:
         conta: instancia de Conta.
         transacoes_banco: lista de dicts (data, descricao, valor, tipo) -- saida dos parsers.
         periodo: date do primeiro dia do mes de referencia.
+        janela: tupla opcional (data_min, data_max) usada no lugar do mes
+            cheio de `periodo` para filtrar o LivroCaixa (RF-H07) -- usado
+            quando a conta e do tipo CARTEIRA, cuja fatura pode conter
+            transacoes de um mes anterior ao vencimento. Se None (default),
+            comportamento inalterado: calcula o mes cheio a partir de
+            `periodo`.
 
     Returns:
         tuple: (itens: list[dict], lancamentos_sistema: list[LivroCaixa])
         Cada item em `itens` tem as chaves: data_banco, descricao_banco, valor,
         tipo, status (CONCILIADO|FALTANDO_SISTEMA|FALTANDO_BANCO), lancamento_lc.
     """
-    primeiro_dia = periodo
-    if periodo.month == 12:
+    if janela is not None:
+        primeiro_dia, ultimo_dia = janela
+    elif periodo.month == 12:
+        primeiro_dia = periodo
         ultimo_dia = date(periodo.year + 1, 1, 1)
     else:
+        primeiro_dia = periodo
         ultimo_dia = date(periodo.year, periodo.month + 1, 1)
 
     lancamentos_sistema = list(
@@ -120,11 +130,13 @@ def calcular_totais(transacoes_banco, lancamentos_sistema):
     return total_banco, total_sistema
 
 
-def criar_conciliacao(conta, transacoes_banco, periodo, arquivo_nome, created_by=None, auto=False, log=None):
+def criar_conciliacao(conta, transacoes_banco, periodo, arquivo_nome, created_by=None, auto=False, log=None, janela=None):
     """Fluxo completo: matching (Camada 1) + persistencia + auto-processamento (Camadas 2/3).
 
     Usado pelo endpoint ConciliacaoViewSet.upload (financeiro/views.py) e pelo
-    management command conciliar_extrato.
+    management command conciliar_extrato -- hoje, por sua vez, atraves de
+    `processar_extrato` (RF-H06), ponto unico de orquestracao entre parsing
+    e criacao da conciliacao.
 
     Args:
         conta: instancia de Conta.
@@ -134,6 +146,8 @@ def criar_conciliacao(conta, transacoes_banco, periodo, arquivo_nome, created_by
         created_by: usuario que disparou a conciliacao (opcional).
         auto: se True, executa auto_processar (Camadas 2 e 3) apos persistir.
         log: callable(str) para relatorio (ex: self.stdout.write); default no-op.
+        janela: tupla opcional (data_min, data_max) repassada para
+            executar_matching (RF-H07) -- ver docstring de executar_matching.
 
     Returns:
         ConciliacaoExtrato criada (ja refletindo o resultado do auto-processamento,
@@ -141,7 +155,7 @@ def criar_conciliacao(conta, transacoes_banco, periodo, arquivo_nome, created_by
     """
     log = log or _noop
 
-    itens, lancamentos_sistema = executar_matching(conta, transacoes_banco, periodo)
+    itens, lancamentos_sistema = executar_matching(conta, transacoes_banco, periodo, janela=janela)
     total_banco, total_sistema = calcular_totais(transacoes_banco, lancamentos_sistema)
 
     with transaction.atomic():
@@ -185,6 +199,77 @@ def criar_conciliacao(conta, transacoes_banco, periodo, arquivo_nome, created_by
     log(f'Diferenca      : R$ {(total_banco - total_sistema):,.2f}')
 
     return conc
+
+
+def processar_extrato(conta, texto, periodo, arquivo_nome, created_by=None, auto=False, log=None):
+    """Ponto unico de orquestracao entre parsing e criar_conciliacao (RF-H06).
+
+    Usado tanto por ConciliacaoViewSet.upload (financeiro/views.py) quanto
+    pelo management command conciliar_extrato -- fim da duplicacao de
+    logica de parsing+filtro que havia nos dois callers (Manutencao #94).
+
+    Args:
+        conta: instancia de Conta ja resolvida pelo caller.
+        texto: str ja extraido do PDF (extrair_texto_pdf ja rodou no
+            caller -- a extracao de texto continua la, pois e ali que o
+            erro de senha e tratado com uma mensagem HTTP diferente).
+        periodo: date do primeiro dia do mes de referencia.
+        arquivo_nome: str, nome do arquivo sem path (RN-D03).
+        created_by: usuario (opcional).
+        auto: bool, repassado para criar_conciliacao.
+        log: callable(str) opcional, repassado para criar_conciliacao.
+
+    Returns:
+        ConciliacaoExtrato criada.
+
+    Raises:
+        ValueError: se nao houver nenhuma transacao reconhecida apos o
+            parsing (RF-H09/RN-H04 -- leitura vazia nunca e sucesso
+            silencioso), ou se get_parser nao encontrar parser para o
+            nome do banco (propagado, nao capturado aqui).
+    """
+    janela = None
+
+    if conta.tipo == 'CARTEIRA':
+        # RF-H07: fatura de cartao usa parse_c6_fatura (nunca parse_c6) e
+        # janela pelas proprias datas das transacoes (+-1 dia) -- nao pelo
+        # mes do periodo, porque settlement internacional pode datar a
+        # transacao em mes anterior ao vencimento da fatura (RN-H03).
+        transacoes_banco = parse_c6_fatura(texto, ano=periodo.year)
+        if transacoes_banco:
+            datas = [t['data'] for t in transacoes_banco]
+            janela = (
+                min(datas) - timedelta(days=1),
+                max(datas) + timedelta(days=1),
+            )
+    else:
+        # RF-H08: conta corrente/poupanca mantem o comportamento atual --
+        # get_parser pelo nome do banco + filtro das transacoes pelo
+        # mes/ano do periodo. ValueError de banco nao suportado propaga.
+        parser = get_parser(conta.nome)
+        transacoes_banco = parser(texto, ano=periodo.year)
+        transacoes_banco = [
+            t for t in transacoes_banco
+            if t['data'].year == periodo.year and t['data'].month == periodo.month
+        ]
+
+    if not transacoes_banco:
+        # RF-H09/RN-H04: leitura vazia nunca e sucesso silencioso -- antes
+        # criava uma ConciliacaoExtrato PROCESSADO com zero itens, e o
+        # usuario interpretava como "tudo conciliado" quando na verdade
+        # nada foi lido do PDF.
+        raise ValueError(f'Nao consegui ler este extrato (banco {conta.nome})')
+
+    return criar_conciliacao(
+        conta=conta,
+        transacoes_banco=transacoes_banco,
+        periodo=periodo,
+        arquivo_nome=arquivo_nome,
+        created_by=created_by,
+        auto=auto,
+        log=log,
+        janela=janela,
+    )
 
 
 def auto_processar(faltando, conta, conc, log=None):

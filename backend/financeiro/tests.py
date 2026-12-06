@@ -22,7 +22,7 @@ from fornecedores.models import Fornecedor
 from vendas.models import Orcamento, Pedido
 
 from . import parsers
-from .conciliacao_service import auto_processar, criar_conciliacao, executar_matching
+from .conciliacao_service import auto_processar, criar_conciliacao, executar_matching, processar_extrato
 from .models import (
     Aporte, Categoria, Conta, ConciliacaoExtrato, Despesa,
     ItemConciliacao, LivroCaixa, PadraoSeguroConciliacao, Receita,
@@ -57,32 +57,115 @@ def _make_conta(nome='Conta C6 PJ', saldo_inicial=Decimal('0')):
 class ParsersTest(TestCase):
     def test_parse_c6_entrada_e_saida(self):
         texto = (
-            '01/07  PIX RECEBIDO JOAO SILVA  +1.500,00\n'
-            '02/07  PAGAMENTO FORNECEDOR XYZ  -320,50\n'
+            '03/08                  03/08                   Entrada PIX        '
+            'Pix recebido c6 de LUIZ EDUARDO GONCALVES FERREIRA'
+            '                                                             R$ 15,00\n'
+            '03/08                  03/08                   Saída PIX          '
+            'Pix enviado para INTEGRATOR TECHNOLOGY AND DESIGN'
+            '                                                             -R$ 97,90\n'
         )
         resultado = parsers.parse_c6(texto, ano=2026)
         self.assertEqual(len(resultado), 2)
         self.assertEqual(resultado[0]['tipo'], 'ENTRADA')
-        self.assertEqual(resultado[0]['valor'], Decimal('1500.00'))
-        self.assertEqual(resultado[0]['data'], date(2026, 7, 1))
+        self.assertEqual(resultado[0]['valor'], Decimal('15.00'))
+        self.assertEqual(resultado[0]['data'], date(2026, 8, 3))
         self.assertEqual(resultado[1]['tipo'], 'SAIDA')
-        self.assertEqual(resultado[1]['valor'], Decimal('320.50'))
+        self.assertEqual(resultado[1]['valor'], Decimal('97.90'))
 
-    def test_parse_c6_ignora_valor_zero(self):
-        texto = '03/07  AJUSTE SEM VALOR  +0,00\n'
-        resultado = parsers.parse_c6(texto, ano=2026)
-        self.assertEqual(resultado, [])
-
-    def test_parse_btg_debito_e_credito(self):
+    def test_parse_c6_debito_de_cartao_fallback_rotulo_generico(self):
+        # RF-H02: rotulo "Débito de Cartão" não está na lista fixa
+        # (Entrada/Saída/Pagamento/Outros) -- precisa do fallback genérico
+        # que decide o tipo pelo sinal do valor. Caso real: Posto Xodó.
         texto = (
-            '01/07/2026  TED RECEBIDA  C  2.000,00\n'
-            '02/07/2026  BOLETO PAGO  D  450,00\n'
+            '05/08                  05/08                   Débito de Cartão   '
+            'POSTO XODO V UBERLANDIA BRA'
+            '                                                                   -R$ 10,00\n'
+        )
+        resultado = parsers.parse_c6(texto, ano=2026)
+        self.assertEqual(len(resultado), 1)
+        self.assertEqual(resultado[0]['tipo'], 'SAIDA')
+        self.assertEqual(resultado[0]['valor'], Decimal('10.00'))
+        self.assertEqual(resultado[0]['data'], date(2026, 8, 5))
+
+    def test_parse_c6_ignora_linha_saldo_contabil(self):
+        texto = (
+            'Saldo contábil do dia 03/08/26                                   R$ 10,13\n'
+        )
+        self.assertEqual(parsers.parse_c6(texto, ano=2026), [])
+
+    def test_parse_c6_pagamento_fatura_cartao(self):
+        texto = (
+            '12/08                  12/08                   Pagamento          '
+            'PGTO FAT CARTAO C6'
+            '                                                                  -R$ 125,99\n'
+        )
+        resultado = parsers.parse_c6(texto, ano=2026)
+        self.assertEqual(len(resultado), 1)
+        self.assertEqual(resultado[0]['tipo'], 'SAIDA')
+        self.assertEqual(resultado[0]['valor'], Decimal('125.99'))
+
+    def test_parse_c6_fatura_real(self):
+        texto = (
+            'Transações do cartão principal\n'
+            'Lembrando: nesta fatura serão lançadas apenas transações feitas até 11/09/26.\n'
+            '\n'
+            '      20 ago   ANTHROPIC* CLAUDE SUB SA                      '
+            'IOF Transações Exterior                         4,04\n'
+            '      20 ago   ANTHROPIC* CLAUDE SUB SA                      '
+            'USD 21,22 | Cotação USD: R$5,44                115,49\n'
+        )
+        resultado = parsers.parse_c6_fatura(texto, ano=2026)
+        self.assertEqual(len(resultado), 2)
+        self.assertEqual(resultado[0]['data'], date(2026, 8, 20))
+        self.assertEqual(resultado[0]['valor'], Decimal('4.04'))
+        self.assertEqual(resultado[0]['tipo'], 'SAIDA')
+        self.assertEqual(resultado[1]['valor'], Decimal('115.49'))
+        self.assertEqual(resultado[1]['tipo'], 'SAIDA')
+
+    def test_parse_c6_fatura_sem_secao_retorna_vazio(self):
+        self.assertEqual(parsers.parse_c6_fatura('texto qualquer sem a seção', ano=2026), [])
+
+    def test_parse_c6_fatura_linha_pagamento_e_entrada(self):
+        texto = (
+            'Transações do cartão principal\n'
+            '      15 set   Inclusao de Pagamento                          50,00\n'
+        )
+        resultado = parsers.parse_c6_fatura(texto, ano=2026)
+        self.assertEqual(resultado[0]['tipo'], 'ENTRADA')
+
+    def test_parse_btg_real_sem_realocacao(self):
+        texto = (
+            '21/07/2026                       Valor de Rendimento Remunera+'
+            '                                                   0,01                                       204,25\n'
+            '24/07/2026                       Pix enviado para Uid Software E Tecnologia Ltda'
+            '                                 -204,00                                    0,25\n'
         )
         resultado = parsers.parse_btg(texto, ano=2026)
         self.assertEqual(len(resultado), 2)
         self.assertEqual(resultado[0]['tipo'], 'ENTRADA')
-        self.assertEqual(resultado[0]['valor'], Decimal('2000.00'))
+        self.assertEqual(resultado[0]['valor'], Decimal('0.01'))
         self.assertEqual(resultado[1]['tipo'], 'SAIDA')
+        self.assertEqual(resultado[1]['valor'], Decimal('204.00'))
+        # nunca captura a coluna de saldo (204,25 / 0,25) como valor
+        self.assertNotIn(Decimal('204.25'), [r['valor'] for r in resultado])
+
+    def test_parse_btg_real_ignora_realocacao_interna(self):
+        texto = (
+            '24/07/2026                       Crédito na Conta Corrente'
+            '                                                       204,00                                     0,25\n'
+            '24/07/2026                       Resgate Conta Remunerada'
+            '                                                        -204,00                                    -203,75\n'
+        )
+        self.assertEqual(parsers.parse_btg(texto, ano=2026), [])
+
+    def test_parse_btg_ignora_linha_saldo_abertura_fechamento(self):
+        texto = (
+            '27/07/2026                       Saldo de fechamento'
+            '                                                                                                        0,25\n'
+            '01/07/2026                       Saldo de abertura'
+            '                                                                                                          204,21\n'
+        )
+        self.assertEqual(parsers.parse_btg(texto, ano=2026), [])
 
     def test_stubs_retornam_lista_vazia(self):
         for func in (parsers.parse_nubank, parsers.parse_inter, parsers.parse_caixa, parsers.parse_itau):
@@ -100,6 +183,17 @@ class ParsersTest(TestCase):
     def test_parse_valor_br(self):
         self.assertEqual(parsers._parse_valor_br('1.234,56'), Decimal('1234.56'))
         self.assertEqual(parsers._parse_valor_br('lixo'), Decimal('0'))
+
+    def test_parse_valor_novo_helper(self):
+        # _parse_valor (porte do SystemD) -- usado internamente pelos
+        # parsers portados; retorna (Decimal, tipo), diferente de
+        # _parse_valor_br (so Decimal).
+        val, tipo = parsers._parse_valor('-R$ 10,00')
+        self.assertEqual(val, Decimal('10.00'))
+        self.assertEqual(tipo, 'SAIDA')
+        val, tipo = parsers._parse_valor('204,00')
+        self.assertEqual(val, Decimal('204.00'))
+        self.assertEqual(tipo, 'ENTRADA')
 
 
 class PdfSenhaTest(TestCase):
@@ -192,12 +286,19 @@ class ExecutarMatchingTest(TestCase):
         self.assertEqual([i['status'] for i in itens], ['CONCILIADO', 'CONCILIADO'])
 
     def test_btg_ignora_realocacao_da_conta_remunerada(self):
+        # Manutencao #94: formato real do BTG nao tem coluna D/C -- e
+        # "DD/MM/AAAA  DESCRICAO  VALOR  SALDO" (ver parsers.parse_btg).
         texto = (
-            '05/07/2026 Aplicação Conta Remunerada D 200,00\n'
-            '05/07/2026 Crédito na Conta Corrente C 200,00\n'
-            '05/07/2026 Resgate Conta Remunerada C 204,00\n'
-            '05/07/2026 Débito na Conta Corrente D 204,00\n'
-            '05/07/2026 PIX RECEBIDO CLIENTE C 200,00\n'
+            '05/07/2026                       Aplicação Conta Remunerada'
+            '                                                        200,00                                      0,00\n'
+            '05/07/2026                       Crédito na Conta Corrente'
+            '                                                        200,00                                    200,00\n'
+            '05/07/2026                       Resgate Conta Remunerada'
+            '                                                        -204,00                                    -4,00\n'
+            '05/07/2026                       Débito na Conta Corrente'
+            '                                                        -204,00                                  -208,00\n'
+            '05/07/2026                       PIX RECEBIDO CLIENTE'
+            '                                                             200,00                                  -8,00\n'
         )
         resultado = parsers.parse_btg(texto, 2026)
         self.assertEqual([r['descricao'] for r in resultado], ['PIX RECEBIDO CLIENTE'])
@@ -440,6 +541,74 @@ class CriarConciliacaoTest(TestCase):
         self.assertEqual(ItemConciliacao.objects.filter(conciliacao=conc).count(), 1)
 
 
+# --- RF-H06 a RF-H09: processar_extrato (Manutencao #94) -------------------
+
+class ProcessarExtratoTest(TestCase):
+    def setUp(self):
+        self.conta_corrente = _make_conta(nome='Conta C6 PJ')
+        self.conta_cartao = Conta.objects.create(
+            nome='Cartao C6 PJ', tipo='CARTEIRA', saldo_inicial=Decimal('0'))
+
+    def test_leitura_vazia_banco_corrente_levanta_valueerror(self):
+        # RF-H09: texto que nao casa nenhuma linha do parser C6 -- antes
+        # criava ConciliacaoExtrato vazia em silencio.
+        with self.assertRaises(ValueError):
+            processar_extrato(
+                conta=self.conta_corrente, texto='texto sem nenhuma transação reconhecível',
+                periodo=date(2026, 8, 1), arquivo_nome='extrato.pdf',
+            )
+        self.assertEqual(ConciliacaoExtrato.objects.count(), 0)
+
+    def test_leitura_vazia_fatura_cartao_levanta_valueerror(self):
+        with self.assertRaises(ValueError):
+            processar_extrato(
+                conta=self.conta_cartao, texto='PDF sem a seção de transações',
+                periodo=date(2026, 9, 1), arquivo_nome='fatura.pdf',
+            )
+        self.assertEqual(ConciliacaoExtrato.objects.count(), 0)
+
+    def test_cartao_usa_parse_c6_fatura_e_janela_pelas_proprias_datas(self):
+        texto = (
+            'Transações do cartão principal\n'
+            '      20 ago   ANTHROPIC* CLAUDE SUB SA   IOF Transações Exterior   4,04\n'
+            '      20 ago   ANTHROPIC* CLAUDE SUB SA   USD 21,22 | Cotação USD: R$5,44   115,49\n'
+        )
+        # Lancamento no LivroCaixa em 20/08 (dentro da janela +-1 dia das
+        # transacoes, mesmo que o periodo informado seja 09/2026 -- a
+        # fatura com vencimento em setembro cobre compra de agosto).
+        LivroCaixa.objects.create(
+            conta=self.conta_cartao, tipo='SAIDA', origem='MANUAL', descricao='Anthropic IOF',
+            valor=Decimal('4.04'), data=date(2026, 8, 20),
+            saldo_anterior=Decimal('0'), saldo_atual=Decimal('-4.04'),
+        )
+        conc = processar_extrato(
+            conta=self.conta_cartao, texto=texto,
+            periodo=date(2026, 9, 1), arquivo_nome='fatura_09.pdf',
+        )
+        item_conciliado = conc.itens.get(valor=Decimal('4.04'))
+        self.assertEqual(item_conciliado.status, 'CONCILIADO')
+
+    def test_banco_corrente_filtra_por_mes_do_periodo(self):
+        texto = (
+            '03/08                  03/08                   Entrada PIX        '
+            'Pix recebido                                                        R$ 15,00\n'
+        )
+        conc = processar_extrato(
+            conta=self.conta_corrente, texto=texto,
+            periodo=date(2026, 8, 1), arquivo_nome='extrato_08.pdf',
+        )
+        self.assertEqual(conc.itens.count(), 1)
+
+    def test_banco_desconhecido_propaga_value_error_do_get_parser(self):
+        conta_nubank = Conta.objects.create(
+            nome='Conta Banco Nao Suportado XYZ', tipo='CORRENTE')
+        with self.assertRaises(ValueError):
+            processar_extrato(
+                conta=conta_nubank, texto='qualquer texto',
+                periodo=date(2026, 8, 1), arquivo_nome='extrato.pdf',
+            )
+
+
 # --- RF-D08 a RF-D11: endpoints (financeiro/views.py) ---------------------
 
 class ConciliacaoListagemAPITest(APITestCase):
@@ -528,7 +697,7 @@ class ConciliacaoUploadAPITest(APITestCase):
         self.client.force_authenticate(self.user)
         self.conta = _make_conta(nome='Conta C6 PJ')
 
-    @patch('financeiro.views.get_parser')
+    @patch('financeiro.conciliacao_service.get_parser')
     @patch('financeiro.views.extrair_texto_pdf')
     def test_upload_cria_conciliacao_rf_d01(self, mock_extrair, mock_get_parser):
         mock_extrair.return_value = 'texto fake'
@@ -544,7 +713,7 @@ class ConciliacaoUploadAPITest(APITestCase):
         conc = ConciliacaoExtrato.objects.get(pk=resp.data['id'])
         self.assertEqual(conc.itens.count(), 1)
 
-    @patch('financeiro.views.get_parser')
+    @patch('financeiro.conciliacao_service.get_parser')
     @patch('financeiro.views.extrair_texto_pdf')
     def test_upload_auto_flag_dispara_auto_processar_bug2_corrigido(self, mock_extrair, mock_get_parser):
         """BUG 2 corrigido: o parametro `auto` do endpoint upload/ era morto (a Camada
@@ -567,7 +736,7 @@ class ConciliacaoUploadAPITest(APITestCase):
         item = conc.itens.first()
         self.assertTrue(item.confirmado)
 
-    @patch('financeiro.views.get_parser')
+    @patch('financeiro.conciliacao_service.get_parser')
     @patch('financeiro.views.extrair_texto_pdf')
     def test_upload_sem_auto_flag_nao_processa_camada_2_3(self, mock_extrair, mock_get_parser):
         PadraoSeguroConciliacao.objects.create(
@@ -601,6 +770,20 @@ class ConciliacaoUploadAPITest(APITestCase):
     def test_upload_campos_obrigatorios_400(self):
         resp = self.client.post('/api/v1/financeiro/conciliacoes/upload/', {}, format='multipart')
         self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+
+    @patch('financeiro.conciliacao_service.get_parser')
+    @patch('financeiro.views.extrair_texto_pdf')
+    def test_upload_leitura_vazia_retorna_400(self, mock_extrair, mock_get_parser):
+        # RF-H09 via API: parser retorna [] -> 400, nao 201 com conciliacao vazia.
+        mock_extrair.return_value = 'texto sem nenhuma transacao'
+        mock_get_parser.return_value = lambda texto, ano: []
+        arquivo = SimpleUploadedFile('extrato_vazio.pdf', b'%PDF-1.4 fake', content_type='application/pdf')
+        resp = self.client.post('/api/v1/financeiro/conciliacoes/upload/', {
+            'arquivo': arquivo, 'conta_id': self.conta.id, 'periodo': '2026-07',
+        }, format='multipart')
+        self.assertEqual(resp.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertIn('erro', resp.data)
+        self.assertEqual(ConciliacaoExtrato.objects.count(), 0)
 
 
 # --- Fase D (Manutenção #11): dashboard com despesas/receitas por mes -----

@@ -5,9 +5,9 @@ from pathlib import Path
 
 from django.core.management.base import BaseCommand, CommandError
 
-from financeiro.conciliacao_service import criar_conciliacao
+from financeiro.conciliacao_service import processar_extrato
 from financeiro.models import Conta
-from financeiro.parsers import extrair_texto_pdf, get_parser
+from financeiro.parsers import extrair_texto_pdf
 
 
 class Command(BaseCommand):
@@ -56,31 +56,21 @@ class Command(BaseCommand):
         except Exception as e:
             raise CommandError(f'Erro ao ler PDF: {e}')
 
-        # Parseia de acordo com o banco
+        # Parsing + filtro + criacao da conciliacao: ponto unico em
+        # processar_extrato (RF-H06/RF-H11) -- antes duplicado aqui e em
+        # ConciliacaoViewSet.upload (financeiro/views.py).
         try:
-            parser = get_parser(conta.nome)
+            conc = processar_extrato(
+                conta=conta,
+                texto=texto,
+                periodo=periodo,
+                arquivo_nome=Path(arquivo).name,
+                created_by=None,
+                auto=auto,
+                log=self.stdout.write,
+            )
         except ValueError as e:
             raise CommandError(str(e))
-
-        transacoes_banco = parser(texto, ano=periodo.year)
-
-        # Filtra so o mes do periodo
-        transacoes_banco = [
-            t for t in transacoes_banco
-            if t['data'].year == periodo.year and t['data'].month == periodo.month
-        ]
-
-        self.stdout.write(f'   Transacoes no extrato: {len(transacoes_banco)}\n')
-
-        conc = criar_conciliacao(
-            conta=conta,
-            transacoes_banco=transacoes_banco,
-            periodo=periodo,
-            arquivo_nome=Path(arquivo).name,
-            created_by=None,
-            auto=auto,
-            log=self.stdout.write,
-        )
 
         # Relatorio detalhado dos itens que ainda aguardam revisao humana
         faltando_sistema = list(conc.itens.filter(status='FALTANDO_SISTEMA'))
