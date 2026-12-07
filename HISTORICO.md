@@ -4,6 +4,14 @@
 > NÃO é carregado automaticamente: consultar só quando precisar do
 > contexto de uma Manutenção antiga (`grep -n "#<N>" HISTORICO.md`).
 
+### [2026-12-07] — Manutenção #95 — CPF/CNPJ com máscara aceitos pela API (clientes, fornecedores, RH)
+- Commits: `0045689` (feat: `DocumentoSemMascaraMixin`) + `96c9a03` (fix: CPFs válidos nos testes de `rh/tests.py`) · URL: https://uidcore.uidsoftware.com.br/ · Sentinel: APROVADO (679/679 testes, 8/8 critérios, 2ª rodada — 1ª reprovou por 3 fixtures de CPF inválido em `rh/tests.py`, corrigido e revalidado)
+- O que mudou: novo `DocumentoSemMascaraMixin` (`common/serializers.py`) tira máscara em `to_internal_value` (antes do `max_length` do DRF rodar) e valida dígito verificador; aplicado em `ClienteSerializer`/`AcionistaClienteSerializer`, `FornecedorSerializer`/`AcionistaFornecedorSerializer` e `ColaboradorSerializer` (RH); `validate_documento` duplicado removido dos serializers de clientes/fornecedores
+- RN-04 (achado do Analista, não estava no pedido original): campo `null=True` (`documento` de Cliente/Fornecedor, `cpf` de Colaborador) grava `None` quando vazio em vez de `''`, preservando a constraint `unique` — mixin usa `self.fields[campo].allow_null`, não hardcoda nome de campo
+- Sem migration (nenhum model mudou) — só serializers + 8 testes novos (`common/test_documento_mascara.py`)
+- CI/CD: GitHub Actions run 47773456999, sucesso (build cacheado, migrate sem pendências, collectstatic ok). `uidcore-backend-1` recriado e saudável (`/` → 200, `/admin/` → 302, mixin confirmado presente na imagem nova via `docker exec`)
+- Gotcha para o próximo agente: a 1ª rodada do Sentinel reprovou porque a validação nova de dígito verificador em `Colaborador.cpf` (correta, pedida pelo RF02) expôs fixtures antigos de `rh/tests.py` com CPF sem dígito verificador válido — não é bug da feature, é teste desatualizado; sempre que adicionar validação de checksum a um campo já existente, checar fixtures de teste que usam esse campo em outros apps
+
 ### [2026-12-06] — Manutenção #94 — parsers de conciliação bancária leem PDFs reais
 - Commit: `5cd5b2d` · URL: https://uidcore.uidsoftware.com.br/ · Sentinel: APROVADO (152 testes, 4/4 parsers validados contra PDFs reais)
 - O que mudou: fix nos parsers de conciliação bancária (financeiro) para ler PDFs reais de extrato, em vez de formato simulado/mock
