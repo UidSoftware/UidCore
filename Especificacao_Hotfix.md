@@ -1,567 +1,437 @@
-# Especificação Hotfix — Manutenção #92
+# Especificação — Hotfix Manutenção #95 — UidCore
 
-**Sistema:** UidCore
-**Módulo:** Agendamento (+ RH, leitura)
-**Data:** 2026-11-03
-**Analista:** Claude (modo manutenção)
+**Sistema:** UidCore | **Caminho:** `/var/www/uidcore` | **Modo:** Hotfix (manual, Luiz Eduardo)
+**Data:** 07/12/2026 | **Analista responsável pela especificação:** Analista (modo hotfix)
 
----
-
-## 1. Contexto
-
-Pedido com 3 frentes no módulo Agendamento:
-
-1. `Agenda.profissional` hoje aponta para `accounts.User` (Manutenção #63) — mistura
-   "quem tem login" com "quem é o profissional de verdade" (`rh.Colaborador`).
-   Um barbeiro/dentista/professor sem acesso ao sistema não aparece como opção,
-   e a mesma pessoa física acaba existindo em dois cadastros desencontrados
-   (Colaborador no RH, User no Agendamento). Trocar o vínculo para
-   `rh.Colaborador` (só ativos).
-2. Controle de vagas por horário **já existe no backend** desde a Manutenção #65
-   (`HorarioDisponivel.vagas`, trava com `select_for_update` em
-   `perform_create` do `CompromissoViewSet`, action `ocupacao/` e o fluxo
-   público já mostram `vagas_disponiveis`/`lotado`). O que falta é: (a) expor
-   isso na tela interna de "Novo Compromisso" (hoje só aparece depois de criado,
-   na coluna da listagem) e (b) fechar um buraco real — a mesma trava de vaga
-   **não existe em `perform_update`**, então editar um compromisso trocando
-   horário/data passa batido pela validação.
-3. A aba "Pendentes" já filtra `origem=PUBLICO, status=AGENDADO` e já confirma/
-   recusa — falta só a explicação textual mais clara e mostrar a origem (e,
-   opcionalmente, o canal) em cada pedido.
-
-**Investigação de código (antes de desenhar a solução) confirmou:**
-- `Agenda.profissional` → FK `User`, nullable, `on_delete=SET_NULL` (migration `0007_agenda_profissional.py`).
-- `AgendaSerializer.profissional_nome` lê `profissional.nome_completo` (campo de `User`).
-- `AgendaViewSet.get_queryset()` filtra por perfil PROFISSIONAL com `Q(profissional=u) | Q(created_by=u)` — compara `profissional` (hoje User) direto com `self.request.user`.
-- `CompromissoViewSet.get_queryset()` tem o mesmo padrão: `Q(created_by=u) | Q(agenda__profissional=u))`.
-- `rh.Colaborador` já tem `usuario` (OneToOneField para `accounts.User`, nullable) — é o vínculo que a migration de dados vai usar para mapear quem já tinha profissional setado.
-- `CompromissoViewSet.perform_create` já valida vaga com `select_for_update` (RF-04/RN-01 da Manutenção #65) — `perform_update` **não tem equivalente**, é herdado puro do `ModelViewSet`.
-- `HorarioDisponivelViewSet.ocupacao` (action `GET .../ocupacao/?data=`) já calcula `vagas`, `vagas_ocupadas`, `vagas_disponiveis` — mas a lógica de contagem (`Compromisso.objects.filter(horario=..., data_horario=..., is_active=True).exclude(status=CANCELADO).count()`) está **duplicada em 4 lugares**: `perform_create`, a action `ocupacao`, `AgendaDisponibilidadePublicaView.get`, e `CompromissoSerializer.get_vagas_restantes`. Nenhuma migration de model é necessária para essa frente, mas a correção de `perform_update` deve reaproveitar a mesma lógica, não duplicar de novo.
-- `rh.ColaboradorViewSet` tem `permission_classes = [IsAdmin]` — se o combo de "Profissional" na tela de Agenda passar a buscar em `/api/v1/rh/colaboradores/`, qualquer usuário OPERACIONAL/MARKETING (que hoje gerencia Agenda livremente, conforme comentário explícito em `AgendaViewSet`) vai receber 403 ao tentar carregar a lista. **Isso é regressão real se não for tratado** — ver RN-01.
-- Aba Pendentes (`PendentesTab`) já existe, já filtra e já confirma/recusa — falta reforçar a explicação e exibir origem/canal por linha.
-- `AgendamentoPublicoView`/`AgendamentoPublicoSerializer` não têm campo `canal` hoje — o pedido pede isso como opcional.
+> Pipeline desta tarefa: Hotfix → Analista (esta especificação) → Planner → Forge → Sentinel → Pilot.
+> Não há frontend envolvido (Loom fora desta tarefa) — o bug é 100% de validação no backend;
+> a tela já envia a máscara, quem precisa aceitar é a API.
 
 ---
 
-## 2. Requisitos Funcionais (RF)
+## 1. Contexto / causa raiz confirmada
 
-### Frente 1 — Profissional vem do RH
+`PessoaBase` (`backend/common/models.py:52-70`) e `Colaborador`
+(`backend/rh/models.py:30`) guardam CPF/CNPJ **só com dígitos**:
 
-- **RF-01.** `Agenda.profissional` passa a ser `ForeignKey` para `rh.Colaborador`
-  (`on_delete=SET_NULL`, `null=True`, `blank=True`, mesmo `related_name`
-  `agendas_vinculadas`), em vez de `accounts.User`.
-- **RF-02.** Migration de dados (`RunPython`, dentro da mesma migration ou em
-  migration separada antes do `RemoveField`): para cada `Agenda` com
-  `profissional_id` (User) preenchido, buscar
-  `rh.Colaborador.objects.filter(usuario_id=agenda.profissional_id, is_active=True).first()`
-  e gravar no novo campo. Se não achar nenhum Colaborador correspondente
-  (ex: User era um perfil administrativo sem Colaborador vinculado, ou o
-  Colaborador está inativo), o novo campo fica `null` — **não falhar a
-  migration**, só coletar e imprimir (via `print()`, aparece no log do
-  `migrate`) a lista de `Agenda.id`/`nome` que ficaram sem profissional, para
-  o Sentinel reportar explicitamente (ver Critério de Aceite CA-10).
-- **RF-03.** Campo de seleção de Profissional (dropdown) só lista
-  `Colaborador` com `is_active=True` — tanto no backend (queryset do campo
-  no serializer) quanto no frontend (endpoint já filtra; não precisa de
-  `filterOptions` adicional).
-- **RF-04.** `AgendaSerializer.profissional_nome` passa a ler
-  `profissional.nome` (campo de `Colaborador`), não mais `.nome_completo`
-  (campo de `User`).
-- **RF-05.** `AgendaViewSet.get_queryset()` e `CompromissoViewSet.get_queryset()`
-  (filtro por perfil PROFISSIONAL) passam a comparar via
-  `profissional__usuario=u` / `agenda__profissional__usuario=u` — como
-  `Colaborador` não é mais o próprio `User` logado, a comparação direta
-  `profissional=u` não funciona mais (seria sempre `False`, quebrando
-  silenciosamente o escopo de dados do perfil PROFISSIONAL).
+| Campo | Model | max_length | null | unique |
+|---|---|---|---|---|
+| `Cliente.documento` / `Fornecedor.documento` | `PessoaBase` | 14 | `True` | `True` |
+| `Cliente.cpf` / `Fornecedor.cpf` | `PessoaBase` | 11 | `False` (default `''`) | não |
+| `Cliente.cnpj` / `Fornecedor.cnpj` | `PessoaBase` | 14 | `False` (default `''`) | não |
+| `AcionistaCliente.cpf` / `AcionistaFornecedor.cpf` | próprios | 11 | `False` (default `''`) | não |
+| `Colaborador.cpf` | `rh/models.py` | 11 | `True` | `True` |
 
-### Frente 2 — Vagas disponíveis visíveis no Novo Compromisso + trava real
+A tela envia com máscara: CPF `529.982.247-25` (14 caracteres) e CNPJ
+`11.222.333/0001-81` (18 caracteres) — maior que o `max_length` do banco.
 
-- **RF-06.** Endpoint de listagem `GET /api/v1/agendamento/horarios-disponiveis/`
-  aceita parâmetro opcional `?data=YYYY-MM-DD`. Quando presente, cada item
-  do resultado ganha `vagas_ocupadas`, `vagas_disponiveis` e `lotado`
-  calculados para aquela data específica (mesma lógica de contagem já usada
-  em `ocupacao`/`perform_create`/view pública — ver RF-09). Quando `data`
-  não é enviado, esses 3 campos vêm `null` (comportamento atual preservado,
-  sem quebrar quem já consome o endpoint sem esse parâmetro).
-- **RF-07.** Tela "Novo/Editar Compromisso" (`CompromissosResourceCrud` em
-  `Agendamento.jsx`) inverte a ordem dos campos: **Data primeiro, Horário
-  depois**. Ao escolher Agenda + Data, o frontend calcula o dia da semana
-  da data e busca
-  `GET /agendamento/horarios-disponiveis/?agenda={id}&dia_semana={d}&ativo=true&data={data}`
-  — só oferece no dropdown os horários daquele dia da semana, cada opção
-  rotulada `"{hora} — {serviço} (X/Y vagas)"`. Opção com `vagas_disponiveis <= 0`
-  aparece **desabilitada** (`disabled` no `<option>`) com rótulo
-  `"(Lotado)"` no final.
-- **RF-08.** Ao trocar a Data depois de já ter escolhido Horário, o campo
-  Horário é limpo (mesmo padrão já existente para "trocar Agenda limpa
-  Horário").
-- **RF-09.** Centralizar a contagem de ocupação (hoje duplicada em 4 lugares)
-  em uma função única, ex. `agendamento/services.py::contar_ocupacao(horario, data) -> (ocupados, disponiveis)`,
-  reaproveitada por: `perform_create`, `perform_update` (RF-10),
-  a action `ocupacao`, `AgendaDisponibilidadePublicaView.get`,
-  `CompromissoSerializer.get_vagas_restantes` e o novo parâmetro `?data=`
-  do RF-06. Mesmo princípio já cobrado em outros módulos financeiros do
-  projeto: nunca duplicar a mesma regra de cálculo em lugares diferentes.
-- **RF-10.** `CompromissoViewSet.perform_update` passa a ter a MESMA
-  validação de vaga de `perform_create` (select_for_update no
-  `HorarioDisponivel`, contar ocupados, comparar com `vagas`) **sempre que
-  o payload do PATCH/PUT alterar `horario` ou `data_horario`** — excluindo
-  o próprio compromisso (`pk` atual) da contagem de ocupados, senão um
-  compromisso que já está contando como "ocupado" no próprio horário se
-  autobloquearia ao ser só confirmado/editado sem trocar de slot.
-- **RF-11.** O backend continua sendo a fonte de verdade (nunca confiar só
-  na tela) — toda validação de tela do RF-07 é complementar, não substitui
-  RF-10/trava existente.
+Em DRF, a ordem de validação por campo é: **field-level** (`max_length`,
+etc. — roda dentro de `field.run_validation()`) **antes** de
+**serializer-level** (`validate_<campo>`, chamado só depois do field-level
+passar). Isso está confirmado em `ClienteSerializer.validate_documento` e
+`FornecedorSerializer.validate_documento` (`backend/clientes/serializers.py:53-57`
+e `backend/fornecedores/serializers.py:37-41`), que já tiram a máscara —
+mas tarde demais, porque são chamados **depois** do `max_length` já ter
+rejeitado o valor. Resultado: cadastro com máscara falha com "Certifique-se
+de que este campo não tenha mais de 11 caracteres", e **nenhum CPF/CNPJ
+jamais foi salvo via tela** nesse formato.
 
-### Frente 3 — Aba Pendentes explicada + origem/canal visível
+A única forma de remover a máscara **antes** do `max_length` rodar é
+sobrescrever `to_internal_value` no serializer (que recebe o payload cru,
+antes de cada campo ser validado individualmente).
 
-- **RF-12.** Aba "Pendentes" ganha um texto de explicação mais completo, substituindo a frase atual por algo como:
-  > "Pedidos feitos pelo **link público de agendamento** (aberto pelo cliente final, sem login) chegam aqui como pendentes — o estúdio precisa Confirmar ou Recusar cada um. Compromissos criados direto pela equipe (aba Compromissos) não passam por esta etapa."
-- **RF-13.** Cada linha da tabela de Pendentes passa a exibir a **origem**
-  (hoje sempre "Público", já que a aba filtra `origem=PUBLICO` — mostrar
-  mesmo assim, de forma explícita, como badge, igual ao já usado no modal
-  de edição de Compromisso) e, se existir, o **canal** (RF-14, opcional).
-- **RF-14 (opcional).** Link público aceita querystring `?canal=` (ex.:
-  `/agendar/estudio-x?canal=instagram`). A página pública
-  (`AgendamentoPublico.jsx`) lê esse parâmetro da própria URL (sem exigir
-  nenhuma navegação adicional do visitante) e envia como campo `canal` no
-  `POST /api/v1/publico/agenda/{slug}/agendar/`. Backend grava em
-  `Compromisso.canal` (novo campo, `CharField` com `choices` livres —
-  `SITE`, `INSTAGRAM`, `WHATSAPP`, `OUTRO` — default `''`/`OUTRO` quando
-  não vier nada). Aba Pendentes mostra o canal como badge adicional ao
-  lado da origem; se vazio, mostra "—".
-  **Esta sub-frente é opcional e não bloqueia a aceitação da manutenção**
-  — pode ficar para um ciclo futuro se o tempo não permitir nesta rodada,
-  mas o Analista recomenda implementar junto por ser de baixo custo
-  (1 campo + 1 migration + 1 leitura de querystring).
+## 2. Material de referência (backup descartado — revisar, não aplicar às cegas)
+
+- `/root/backups/uidcore-descartado-0911-20261207.patch` — contém o núcleo
+  correto da ideia (`DocumentoSemMascaraMixin` em `to_internal_value` +
+  `validate_cpf`/`validate_cnpj`), mas **está incompleto** frente ao pedido
+  desta Manutenção:
+  - não remove o `validate_documento` (re.sub) duplicado de
+    `ClienteSerializer`/`FornecedorSerializer` (pedido item 3);
+  - não toca em `backend/rh/serializers.py` (`ColaboradorSerializer`),
+    que também tem `cpf` com máscara quebrando hoje (pedido item 2);
+  - **tem uma lacuna de regra de negócio que esta especificação corrige**
+    — ver RN-04 abaixo. Aplicar o patch literalmente reintroduziria um
+    bug de constraint única.
+- `/root/backups/uidcore-descartado-0911-20261207-novos.tgz` →
+  `backend/common/test_documento_mascara.py` — 6 testes aproveitáveis
+  (cliente PF/PJ, acionista, fornecedor, CPF inválido, CPF vazio).
+  `backend/test_whitelist_pdv.py` **não faz parte deste hotfix — descartar,
+  não commitar** (fora de escopo, veio misturado no tgz do backup).
+
+## 3. RN-04 — achado da análise, não estava no pedido original (revisar com Forge)
+
+`Cliente.documento` e `Colaborador.cpf` são `null=True, unique=True`. O
+`validate_documento` atual converte string vazia em `None` de propósito
+(`backend/clientes/serializers.py:53-56` e equivalente em fornecedores) —
+**sem isso, dois cadastros com documento vazio gravam `''` duas vezes e
+batem na constraint única** (`IntegrityError`), porque `''` não é `None`
+para efeito de unicidade no Postgres.
+
+Pedido item 3 diz para remover esse `validate_documento` "coberto pelo
+mixin" — mas o mixin do patch de referência **só tira máscara, não
+reproduz a conversão vazio→`None`**. Se o Forge remover o método e copiar
+o mixin do backup literalmente, meses de cadastro sem documento (comum:
+cliente PF que só tem CPF, ou nem isso) voltam a quebrar o primeiro
+cadastro duplicado vazio — regressão silenciosa, sem teste do backup
+cobrindo esse caso (o teste `test_cpf_vazio_continua_aceito` testa `cpf`,
+que não é `unique`, não testa `documento` nem `Colaborador.cpf`).
+
+**Decisão desta especificação:** o mixin não deve hardcodar o nome do
+campo `documento` — deve perguntar ao próprio serializer se o campo
+aceita `null` (`self.fields[campo].allow_null`, que o `ModelSerializer`
+já preenche sozinho a partir de `null=True` do model) e, só então,
+trocar string vazia por `None` após tirar a máscara. Isso cobre
+`documento` (Cliente/Fornecedor) e `Colaborador.cpf` (também
+`null=True, unique=True`) com a mesma linha de código, e **não** afeta
+`cpf`/`cnpj` de Cliente/Fornecedor nem `AcionistaCliente/Fornecedor.cpf`
+(esses não são `null=True` — ficam `''`, como já é hoje).
 
 ---
 
-## 3. Regras de Negócio (RN)
+## 4. Requisitos Funcionais
 
-- **RN-01 (crítica — regressão a evitar).** `rh.ColaboradorViewSet` hoje é
-  `permission_classes = [IsAdmin]` (toda a ação, inclusive `list`/`retrieve`).
-  Se o combo "Profissional" da tela de Agenda passar a chamar
-  `GET /api/v1/rh/colaboradores/` sem mudar isso, qualquer usuário
-  OPERACIONAL/MARKETING que hoje gerencia Agenda livremente (comentário
-  explícito no código: *"restringir quebraria OPERACIONAL/MARKETING, que
-  hoje gerenciam agendas livremente"*) vai receber 403 ao abrir o formulário
-  de Agenda — regressão real, não hipotética. Corrigir com
-  `ColaboradorViewSet.get_permissions()` liberando `list`/`retrieve` para
-  qualquer autenticado, mantendo `create`/`update`/`partial_update`/`destroy`
-  restritos a `IsAdmin` (mesmo padrão de override documentado no CLAUDE.md
-  global — `get_permissions()` sempre vence sobre `permission_classes` do
-  decorator, então o `if self.action in (...)` tem que estar dentro dele).
-- **RN-02.** Só `Colaborador` com `is_active=True` pode ser selecionado como
-  profissional de uma Agenda — Colaborador desligado (soft delete) não
-  aparece na lista nem é aceito num POST/PATCH direto (validação no
-  serializer, queryset do campo FK restrito a `is_active=True`).
-- **RN-03.** A migration de dados (RF-02) é **não-destrutiva por design**:
-  nunca falha por falta de Colaborador correspondente — só reporta. A
-  'Agenda' em si nunca é bloqueada ou apagada por ficar sem profissional.
-- **RN-04.** Trava de vaga (RF-10) nunca conta o próprio compromisso sendo
-  editado como ocupante do slot — só os outros compromissos ativos
-  (`is_active=True`, excluindo `CANCELADO`) daquele `horario`+`data_horario`.
-- **RN-05.** Trava de vaga em `perform_update` só precisa rodar quando
-  `horario` ou `data_horario` mudam no payload — editar só `titulo`,
-  `observacoes`, `status` etc. sem tocar nesses dois campos não deve pagar
-  o custo (nem o risco) de uma validação de vaga que não é relevante para
-  a mudança.
-- **RN-06.** `canal` (RF-14, se implementado) é só um rótulo informativo —
-  nunca usado para alterar permissão, preço ou qualquer regra de negócio.
-  Não exigir obrigatoriedade: ausência de `canal` (link sem querystring)
-  é o caso normal e esperado hoje (link único, sem distinção de canal).
-- **RN-07.** Nenhuma mudança nesta manutenção altera o comportamento já
-  existente do fluxo público de agendamento (`AgendaDisponibilidadePublicaView`/
-  `AgendamentoPublicoView`) quanto a vagas — ele já funciona corretamente
-  (Manutenção #65); a única adição ali é o campo opcional `canal`.
-
----
-
-## 4. Telas (detalhamento para o Loom)
-
-### 4.1 Agendamento → aba Agendas (formulário Nova/Editar Agenda)
-
-Campo "Profissional responsável" (hoje `select-remote` em
-`accounts/usuarios` filtrando `perfil=PROFISSIONAL`) passa a ser:
-
-```js
-{
-  name: 'profissional',
-  label: 'Profissional responsável',
-  type: 'select-remote',
-  endpoint: 'rh/colaboradores',
-  labelField: 'nome',
-  params: {},              // backend já restringe a is_active=True
-}
+```
+RF01 - A API deve aceitar CPF/CNPJ com máscara nos campos documento/cpf/cnpj
+       de Cliente, Fornecedor, AcionistaCliente, AcionistaFornecedor e
+       Colaborador, persistindo só os dígitos.
+RF02 - A API deve continuar rejeitando CPF/CNPJ com dígito verificador
+       inválido, mascarado ou não, com mensagem clara no campo (cpf/cnpj).
+RF03 - A API deve continuar aceitando CPF/CNPJ em branco nesses 5 cadastros
+       (campo opcional/blank=True em todos os models envolvidos).
 ```
 
-Coluna da tabela de Agendas continua `profissional_nome` (agora vem de
-`Colaborador.nome`, sem mudança visual de posição/rótulo).
+## 5. Regras de Negócio
 
-### 4.2 Agendamento → aba Compromissos (modal Novo/Editar Compromisso)
-
-Reordenar o bloco "Horário disponível" (hoje: Horário → Data) para
-Data → Horário:
-
-1. Campo **Data do Compromisso** (`type="date"`) vem antes do Horário.
-   Habilitado assim que uma Agenda é escolhida.
-2. Ao preencher a Data (e já ter Agenda escolhida), calcular o dia da
-   semana (`new Date(data).getDay()`, convertendo para a convenção
-   0=Segunda usada pelo backend) e buscar os horários daquele dia via
-   `GET /agendamento/horarios-disponiveis/?agenda={id}&dia_semana={d}&ativo=true&data={data}`.
-3. Campo **Horário Disponível** (select) só aparece habilitado depois da
-   Data preenchida. Cada opção mostra:
-   `"{hora_inicio} — {servico || 'Sem rótulo'} ({vagas_ocupadas}/{vagas} vagas)"`
-   — opção com `vagas_disponiveis <= 0` vem com `disabled` e sufixo
-   `" (Lotado)"`.
-4. Trocar a Data limpa o Horário selecionado (mesmo padrão já existente
-   para Agenda → Horário).
-5. Submissão continua enviando `agenda`, `horario`, `data_horario` como
-   hoje — o backend valida de novo (RF-10/RF-11), e se vier 400 com
-   `{"erro": "Horário sem vagas disponíveis."}` o toast de erro já existente
-   (`extractErrorMessage`) mostra a mensagem; o modal permanece aberto para
-   o usuário escolher outro horário/data.
-
-### 4.3 Agendamento → aba Pendentes
-
-- Substituir o texto abaixo do título `"Compromissos recebidos pelo
-  agendamento público aguardando confirmação."` pelo texto do RF-12
-  (pode manter curto, mas precisa deixar claro a diferença entre
-  "vindo do link público" vs "criado pela equipe").
-- Nova coluna **Origem** na tabela (entre "Serviço" e "Recebido em"),
-  sempre mostrando o badge "🌐 Público" (reaproveitar o mesmo estilo de
-  badge já usado no modal de edição de Compromisso, `Globe`/`Shield` da
-  lucide-react) — redundante com o filtro da aba, mas pedido explicitamente
-  pelo cliente para deixar claro de onde cada pedido vem.
-- Se RF-14 (canal) for implementado: badge adicional ao lado, ex.
-  `📷 Instagram` / `🌐 Site` / `💬 WhatsApp` / `—` quando vazio.
-
-### 4.4 Página pública `/agendar/{slug}` (só se RF-14 for implementado)
-
-- Ao montar a página, ler `?canal=` da própria URL
-  (`new URLSearchParams(window.location.search).get('canal')`), validar
-  contra os valores aceitos (`site`, `instagram`, `whatsapp` — case
-  insensitive) e guardar em estado local.
-- Incluir `canal` no payload do `POST /publico/agenda/{slug}/agendar/`
-  (campo opcional — enviar `''`/omitir se não vier nenhum valor reconhecido
-  na URL).
+```
+RN01 - Tirar a máscara acontece em to_internal_value, antes do max_length
+       nativo do DRF rodar (field-level roda antes de validate_<campo>).
+RN02 - validate_cpf/validate_cnpj chamam validar_cpf/validar_cnpj de
+       common/validators.py (dígito verificador) — mesma função já usada
+       pelo validator do model em PessoaBase.documento, sem duplicar regra.
+RN03 - CPF/CNPJ vazio continua aceito (não entra em validar_cpf/validar_cnpj
+       se o valor, após tirar máscara, for string vazia).
+RN04 - [achado nesta análise] Campo que aceita null=True (documento de
+       Cliente/Fornecedor; cpf de Colaborador) grava None quando vazio,
+       não string vazia — preserva a constraint unique já existente nesses
+       3 campos. Campo que NÃO aceita null (cpf/cnpj de Cliente/Fornecedor,
+       cpf de AcionistaCliente/Fornecedor) continua gravando '' como hoje.
+```
 
 ---
 
-## 5. Spec Backend (para o Forge)
+## 6. Especificação backend — arquivo por arquivo
 
-### 5.1 Models
+### 6.1 `backend/common/serializers.py` — novo mixin
 
-**`agendamento/models.py` — `Agenda`:**
+**Antes (completo, 17 linhas):**
 ```python
-profissional = models.ForeignKey(
-    'rh.Colaborador', verbose_name='profissional responsável',
-    null=True, blank=True, on_delete=models.SET_NULL,
-    related_name='agendas_vinculadas',
-    limit_choices_to={'is_active': True},
-)
-```
-(trocar o `to=settings.AUTH_USER_MODEL` por `'rh.Colaborador'` — atenção à
-dependência circular de apps: `agendamento` precisa poder referenciar
-`rh` via string `'rh.Colaborador'`, sem import direto no topo do módulo,
-igual ao padrão já usado para `'clientes.Cliente'` em `Compromisso`.)
+from rest_framework import serializers
 
-**`agendamento/models.py` — `Compromisso` (só se RF-14 for implementado):**
-```python
-class CanalCompromisso(models.TextChoices):
-    SITE      = 'SITE', 'Site'
-    INSTAGRAM = 'INSTAGRAM', 'Instagram'
-    WHATSAPP  = 'WHATSAPP', 'WhatsApp'
-    OUTRO     = 'OUTRO', 'Outro'
 
-canal = models.CharField(
-    max_length=10, choices=CanalCompromisso.choices, blank=True, default='',
-)
-```
-
-### 5.2 Migrations (agendamento)
-
-Sequência obrigatória (3 migrations, nesta ordem, para nunca perder dado):
-
-1. `0011_agenda_profissional_colaborador.py` — `AddField` de um campo
-   temporário `profissional_colaborador` (FK para `rh.Colaborador`, mesmas
-   opções do RF-01) **sem tocar no campo `profissional` (User) antigo**.
-2. `0012_migra_profissional_para_colaborador.py` — `RunPython` (RF-02):
-   ```python
-   def migrar(apps, schema_editor):
-       Agenda = apps.get_model('agendamento', 'Agenda')
-       Colaborador = apps.get_model('rh', 'Colaborador')
-       sem_match = []
-       for agenda in Agenda.objects.filter(profissional_id__isnull=False):
-           colaborador = Colaborador.objects.filter(
-               usuario_id=agenda.profissional_id, is_active=True,
-           ).first()
-           if colaborador:
-               agenda.profissional_colaborador = colaborador
-               agenda.save(update_fields=['profissional_colaborador'])
-           else:
-               sem_match.append(f'Agenda#{agenda.id} ({agenda.nome})')
-       if sem_match:
-           print(
-               f'[Manutencao 92] {len(sem_match)} agenda(s) sem Colaborador '
-               f'correspondente, profissional ficou vazio: {", ".join(sem_match)}'
-           )
-       else:
-           print('[Manutencao 92] todas as agendas com profissional foram migradas com sucesso.')
-   ```
-   (função reversa pode ser no-op — `migrations.RunPython.noop` — já que é
-   migração de dado derivado, não primário).
-3. `0013_agenda_remove_profissional_rename.py` — `RemoveField('profissional')`
-   (o antigo, FK para User) seguido de `RenameField('profissional_colaborador',
-   'profissional')`.
-
-**Importante para o Sentinel:** rodar a migration 2 em produção e capturar
-a saída do `print()` no log do `migrate` — é o relatório pedido no RF-02/RN-03.
-Se a lista vier vazia, documentar isso explicitamente ("0 agendas sem
-profissional correspondente") em vez de omitir.
-
-Migration adicional (só se RF-14): `0014_compromisso_canal.py` — `AddField`
-simples, sem `RunPython` (default `''` cobre todos os registros existentes).
-
-### 5.3 Serializers
-
-**`AgendaSerializer`:**
-- `profissional_nome = serializers.CharField(source='profissional.nome', read_only=True, allow_null=True)` (trocar `.nome_completo` por `.nome`).
-- Campo `profissional` (gerado automaticamente pelo `ModelSerializer` a
-  partir do model) deve restringir o queryset a `Colaborador.objects.filter(is_active=True)`
-  — como o manager padrão (`BaseModelManager`) já filtra `deleted_at__isnull=True`
-  mas não necessariamente `is_active` sozinho, declarar explicitamente:
-  ```python
-  profissional = serializers.PrimaryKeyRelatedField(
-      queryset=Colaborador.objects.filter(is_active=True), required=False, allow_null=True,
-  )
-  ```
-
-**`HorarioDisponivelSerializer`** (RF-06): adicionar campos calculados
-opcionais:
-```python
-vagas_ocupadas    = serializers.SerializerMethodField(read_only=True)
-vagas_disponiveis = serializers.SerializerMethodField(read_only=True)
-lotado            = serializers.SerializerMethodField(read_only=True)
-
-def _data_contexto(self):
-    request = self.context.get('request')
-    if not request:
-        return None
-    data_str = request.query_params.get('data')
-    if not data_str:
-        return None
-    try:
-        return date.fromisoformat(data_str)
-    except ValueError:
-        return None
-
-def get_vagas_ocupadas(self, obj):
-    data = self._data_contexto()
-    if not data:
-        return None
-    ocupados, _ = contar_ocupacao(obj, data)
-    return ocupados
-
-def get_vagas_disponiveis(self, obj):
-    data = self._data_contexto()
-    if not data:
-        return None
-    _, disponiveis = contar_ocupacao(obj, data)
-    return disponiveis
-
-def get_lotado(self, obj):
-    disp = self.get_vagas_disponiveis(obj)
-    return disp is not None and disp <= 0
-```
-(`contar_ocupacao` importado de `agendamento/services.py`, RF-09 —
-precisa passar `context={'request': request}` ao serializer na view, que
-o `ModelViewSet` já faz por padrão.)
-
-**`CompromissoSerializer.get_vagas_restantes`** passa a chamar
-`contar_ocupacao` também, em vez da query inline duplicada.
-
-**(Se RF-14) `AgendamentoPublicoSerializer`:** novo campo opcional
-`canal = serializers.ChoiceField(choices=CanalCompromisso.choices, required=False, allow_blank=True, default='')`.
-
-### 5.4 Services (novo)
-
-`agendamento/services.py` (novo arquivo, RF-09):
-```python
-def contar_ocupacao(horario, data_horario, excluir_pk=None):
+class AuditFieldsMixin(serializers.Serializer):
     """
-    Retorna (ocupados, disponiveis) para um HorarioDisponivel numa data
-    especifica. Nao usa select_for_update aqui (leitura) -- quem precisa
-    de trava contra corrida (perform_create/perform_update) faz o
-    select_for_update no HorarioDisponivel ANTES de chamar esta funcao,
-    dentro do proprio transaction.atomic().
-
-    excluir_pk: pk do Compromisso a excluir da contagem (RN-04) -- usado
-    na edicao, para o proprio compromisso nao contar como ocupante do
-    slot que ele mesmo ja ocupa.
+    Mixin para serializers de model que herda common.models.BaseModel.
+    Expõe apenas o nome de quem criou/alterou — nunca o FK cru
+    (created_by/updated_by), que não é gravável via payload (RN-03).
     """
-    from .models import Compromisso, StatusCompromisso
-    qs = Compromisso.objects.filter(
-        horario=horario, data_horario=data_horario, is_active=True,
-    ).exclude(status=StatusCompromisso.CANCELADO)
-    if excluir_pk:
-        qs = qs.exclude(pk=excluir_pk)
-    ocupados = qs.count()
-    disponiveis = max(0, horario.vagas - ocupados)
-    return ocupados, disponiveis
+
+    created_by_nome = serializers.CharField(
+        source='created_by.nome_completo', read_only=True, default=''
+    )
+    updated_by_nome = serializers.CharField(
+        source='updated_by.nome_completo', read_only=True, default=''
+    )
 ```
-Reaproveitar em: `perform_create`, `perform_update` (novo, passando
-`excluir_pk=instance.pk`), action `ocupacao`,
-`AgendaDisponibilidadePublicaView.get`,
-`CompromissoSerializer.get_vagas_restantes` (passando
-`excluir_pk=obj.pk`, já que o próprio objeto sempre está na contagem
-quando se olha `vagas_restantes` de um compromisso existente — mesmo
-raciocínio do RN-04), `HorarioDisponivelSerializer` (RF-06, sem
-`excluir_pk`, pois ali não há compromisso de referência).
 
-### 5.5 Views
-
-**`CompromissoViewSet.perform_update`** (RF-10, novo método — hoje não
-existe, herda do `AuditMixin`):
+**Depois — adicionar (sem alterar `AuditFieldsMixin`):**
 ```python
-def perform_update(self, serializer):
-    instance = serializer.instance
-    horario_mudou = 'horario' in serializer.validated_data and serializer.validated_data['horario'] != instance.horario
-    data_mudou = 'data_horario' in serializer.validated_data and serializer.validated_data['data_horario'] != instance.data_horario
+import re
 
-    if not (horario_mudou or data_mudou):
-        serializer.save(updated_by=self.request.user)
-        return
+from rest_framework import serializers
 
-    horario = serializer.validated_data.get('horario', instance.horario)
-    data_horario = serializer.validated_data.get('data_horario', instance.data_horario)
+from common.validators import validar_cnpj, validar_cpf
 
-    if horario and data_horario:
-        with transaction.atomic():
-            h = HorarioDisponivel.objects.select_for_update().get(pk=horario.pk)
-            ocupados, _ = contar_ocupacao(h, data_horario, excluir_pk=instance.pk)
-            if ocupados >= h.vagas:
-                raise ValidationError({'erro': 'Horário sem vagas disponíveis.'})
-            serializer.save(updated_by=self.request.user)
-    else:
-        serializer.save(updated_by=self.request.user)
+
+class AuditFieldsMixin(serializers.Serializer):
+    ...  # inalterado
+
+
+class DocumentoSemMascaraMixin:
+    """
+    CPF/CNPJ chegam da tela com máscara ("123.456.789-01" = 14 caracteres,
+    CNPJ = 18), mas o banco guarda só dígitos (cpf 11, cnpj/documento 14).
+    O max_length do DRF roda ANTES de qualquer validate_<campo> (RN-01),
+    então a máscara precisa sair em to_internal_value — senão o cadastro
+    falha com "não mais que 11 caracteres". Também confere o dígito
+    verificador (RN-02).
+
+    Campo com null=True no model (ex.: Cliente/Fornecedor.documento,
+    Colaborador.cpf) grava None quando vazio, não '' — preserva a
+    constraint unique desses campos (RN-04). Não hardcoda o nome do
+    campo: usa self.fields[campo].allow_null, que o ModelSerializer já
+    deriva do null=True do model.
+    """
+
+    CAMPOS_SO_DIGITOS = ('documento', 'cpf', 'cnpj')
+
+    def to_internal_value(self, data):
+        if hasattr(data, 'copy'):
+            data = data.copy()
+            for campo in self.CAMPOS_SO_DIGITOS:
+                if campo not in data or campo not in self.fields:
+                    continue
+                valor = data.get(campo)
+                if isinstance(valor, str):
+                    if valor:
+                        valor = re.sub(r'\D', '', valor)
+                    if not valor and self.fields[campo].allow_null:
+                        valor = None
+                    data[campo] = valor
+        return super().to_internal_value(data)
+
+    def validate_cpf(self, value):
+        if value:
+            validar_cpf(value)
+        return value
+
+    def validate_cnpj(self, value):
+        if value:
+            validar_cnpj(value)
+        return value
 ```
 
-**`AgendaViewSet.get_queryset`** (RF-05):
+> Nota para o Forge: `DocumentoSemMascaraMixin` não herda
+> `serializers.Serializer` (é mixin puro, cooperativo via `super()`) e
+> **precisa vir antes** de `serializers.ModelSerializer` no MRO de quem
+> o usa — por isso a ordem dos mixins nas classes abaixo importa.
+
+### 6.2 `backend/clientes/serializers.py`
+
+**Antes:**
 ```python
-qs = qs.filter(Q(profissional__usuario=u) | Q(created_by=u))
+import re
+from rest_framework import serializers
+from common.serializers import AuditFieldsMixin
+from .models import AcionistaCliente, Cliente, HistoricoCliente
+
+...
+
+class AcionistaClienteSerializer(serializers.ModelSerializer):
+    id = serializers.IntegerField(source='pk', read_only=True)
+
+    class Meta:
+        model = AcionistaCliente
+        fields = ['id', 'nome', 'email', 'cpf', 'telefone', 'whatsapp', 'principal', 'is_active', 'created_at']
+        read_only_fields = ['created_at']
+
+
+class ClienteSerializer(AuditFieldsMixin, serializers.ModelSerializer):
+    ...
+    def validate_documento(self, value):
+        if value == '':
+            return None
+        if value:
+            value = re.sub(r'\D', '', value)
+        return value
 ```
 
-**`CompromissoViewSet.get_queryset`** (RF-05):
+**Depois:**
 ```python
-qs = qs.filter(Q(created_by=u) | Q(agenda__profissional__usuario=u))
+from rest_framework import serializers
+from common.serializers import AuditFieldsMixin, DocumentoSemMascaraMixin
+from .models import AcionistaCliente, Cliente, HistoricoCliente
+
+...
+
+class AcionistaClienteSerializer(DocumentoSemMascaraMixin, serializers.ModelSerializer):
+    id = serializers.IntegerField(source='pk', read_only=True)
+
+    class Meta:
+        model = AcionistaCliente
+        fields = ['id', 'nome', 'email', 'cpf', 'telefone', 'whatsapp', 'principal', 'is_active', 'created_at']
+        read_only_fields = ['created_at']
+
+
+class ClienteSerializer(DocumentoSemMascaraMixin, AuditFieldsMixin, serializers.ModelSerializer):
+    ...
+    # validate_documento REMOVIDO — RN-04 (vazio→None para campo null=True)
+    # agora é genérico no mixin; dígito verificador de documento já vem do
+    # validator do model (PessoaBase.documento, validators=[validar_documento]),
+    # que o ModelSerializer herda sozinho — não precisa de validate_documento
+    # para isso.
 ```
 
-**`HorarioDisponivelViewSet.get_queryset`/listagem** (RF-06): garantir que
-o `context` passado ao serializer inclui `request` (padrão do DRF já faz
-isso automaticamente via `get_serializer_context()` do `ModelViewSet` —
-só confirmar que não foi sobrescrito sem repassar `request`).
+- Remover `import re` do topo (deixa de ser usado neste arquivo).
+- Remover o método `validate_documento` inteiro de `ClienteSerializer`.
+- Acrescentar `DocumentoSemMascaraMixin` **primeiro** na lista de herança
+  de `AcionistaClienteSerializer` e `ClienteSerializer`.
 
-**`rh/views.py` — `ColaboradorViewSet`** (RN-01):
+### 6.3 `backend/fornecedores/serializers.py`
+
+Mesma mudança, espelhada:
+
+**Antes:**
 ```python
-def get_permissions(self):
-    if self.action in ('list', 'retrieve'):
-        return [IsAuthenticated()]
-    return [IsAdmin()]
+import re
+from rest_framework import serializers
+from common.serializers import AuditFieldsMixin
+from .models import AcionistaFornecedor, Fornecedor
+
+
+class AcionistaFornecedorSerializer(serializers.ModelSerializer):
+    ...
+
+class FornecedorSerializer(AuditFieldsMixin, serializers.ModelSerializer):
+    ...
+    def validate_documento(self, value):
+        if value == '':
+            return None
+        if value:
+            value = re.sub(r'\D', '', value)
+        return value
 ```
 
-### 5.6 Testes esperados (Sentinel vai cobrar)
+**Depois:**
+```python
+from rest_framework import serializers
+from common.serializers import AuditFieldsMixin, DocumentoSemMascaraMixin
+from .models import AcionistaFornecedor, Fornecedor
 
-- Agenda com `profissional` setado para Colaborador ativo → aparece
-  corretamente no serializer (`profissional_nome`).
-- Agenda com `profissional` apontando para Colaborador inativo → rejeitado
-  no POST/PATCH (ou nunca chega a essa situação pois o queryset do campo
-  já filtra ativos).
-- Migration de dados: criar cenário com Agenda.profissional(User) com e
-  sem Colaborador correspondente, rodar a migration, confirmar os dois
-  resultados.
-- `HorarioDisponivel` com 2 vagas: criar 2 Compromissos AGENDADO/CONFIRMADO
-  no mesmo horário+data → sucesso; 3º → 400 com `"Horário sem vagas disponíveis."`.
-- `GET /horarios-disponiveis/?data=...` retorna `vagas_ocupadas`/
-  `vagas_disponiveis`/`lotado` corretos; sem `?data=` retorna `null` nos 3 campos.
-- PATCH mudando `horario`/`data_horario` de um compromisso existente para
-  um slot lotado → 400; PATCH mudando só `titulo`/`status` sem tocar
-  horario/data_horario → sucesso mesmo que o horário já esteja "lotado"
-  por outros (não deve re-validar vaga nesse caso, RN-05).
-- PATCH re-salvando o MESMO horario+data_horario que o compromisso já tinha
-  (ex.: edição que não mexe no slot, mas o campo vem no payload igual)
-  → sucesso, não conta o próprio compromisso contra si mesmo (RN-04).
-- `ColaboradorViewSet`: usuário OPERACIONAL consegue `GET /rh/colaboradores/`
-  (200), mas `POST`/`PATCH`/`DELETE` continuam 403 para ele.
-- (Se RF-14) `POST /publico/agenda/{slug}/agendar/` com `?canal=` ou campo
-  `canal` no payload grava corretamente; sem `canal` grava `''`/`OUTRO`.
+
+class AcionistaFornecedorSerializer(DocumentoSemMascaraMixin, serializers.ModelSerializer):
+    ...
+
+class FornecedorSerializer(DocumentoSemMascaraMixin, AuditFieldsMixin, serializers.ModelSerializer):
+    ...
+    # validate_documento REMOVIDO — mesma razão do item 6.2
+```
+
+- Remover `import re` do topo.
+- Remover `validate_documento` de `FornecedorSerializer`.
+- Acrescentar `DocumentoSemMascaraMixin` primeiro na herança das duas classes.
+
+### 6.4 `backend/rh/serializers.py` — não está no backup, é novo nesta Manutenção
+
+**Antes:**
+```python
+from rest_framework import serializers
+
+from common.serializers import AuditFieldsMixin
+
+from .models import Cargo, Colaborador, FolhaPagamento, RegistroFerias
+
+...
+
+class ColaboradorSerializer(AuditFieldsMixin, serializers.ModelSerializer):
+    id           = serializers.IntegerField(source='pk', read_only=True)
+    ...
+```
+
+**Depois:**
+```python
+from rest_framework import serializers
+
+from common.serializers import AuditFieldsMixin, DocumentoSemMascaraMixin
+
+from .models import Cargo, Colaborador, FolhaPagamento, RegistroFerias
+
+...
+
+class ColaboradorSerializer(DocumentoSemMascaraMixin, AuditFieldsMixin, serializers.ModelSerializer):
+    id           = serializers.IntegerField(source='pk', read_only=True)
+    ...
+```
+
+- `Colaborador.cpf` é `max_length=11, unique=True, null=True, blank=True`
+  (`backend/rh/models.py:30`) — exatamente o caso do RN-04: mascarado
+  hoje falha por `max_length`, e precisa continuar gravando `None` (não
+  `''`) quando vazio por já ser `unique`.
+- Nenhum outro campo de `Colaborador` muda. `Cargo`, `FolhaPagamento`,
+  `RegistroFerias` não têm CPF/CNPJ — não entram no mixin.
 
 ---
 
-## 6. Critérios de Aceite (CA)
+## 7. Testes — `backend/common/test_documento_mascara.py` (novo)
 
-- **CA-01.** `Agenda.profissional` é FK para `rh.Colaborador`; dropdown de
-  Profissional na tela de Agenda busca em `rh/colaboradores` e só lista
-  ativos.
-- **CA-02.** Usuário com perfil OPERACIONAL ou MARKETING continua
-  conseguindo abrir o formulário de Agenda e escolher um Profissional sem
-  erro 403 (RN-01 verificada via API real com usuário não-admin).
-- **CA-03.** Migration de dados executada em produção/teste real: toda
-  Agenda que tinha `profissional` (User) com Colaborador correspondente
-  ativo migrou para esse Colaborador; as que não tinham ficaram com
-  `profissional=null` e aparecem listadas no log do `migrate` (conferido
-  pelo Sentinel, reportado explicitamente mesmo se a lista for vazia).
-- **CA-04.** `HorarioDisponivel` com 2 vagas aceita exatamente 2
-  Compromissos (não cancelados) no mesmo horário+data e recusa o 3º via
-  API com 400 — testado tanto em `POST` (criação) quanto em `PATCH`
-  (edição trocando horário/data de um compromisso existente para um slot
-  já com 2 ocupados).
-- **CA-05.** Editar um compromisso sem tocar em `horario`/`data_horario`
-  (ex.: só mudar `status` de AGENDADO para CONFIRMADO) nunca é bloqueado
-  por falta de vaga, mesmo que o horário esteja no limite.
-- **CA-06.** Tela "Novo Compromisso": ao escolher Agenda + Data, o dropdown
-  de Horário mostra só os horários daquele dia da semana, com contagem
-  "X/Y vagas" visível, e horário lotado aparece desabilitado na lista.
-- **CA-07.** Aba Pendentes mostra o texto explicativo novo (RF-12) e a
-  coluna/badge de Origem em cada linha.
-- **CA-08 (se RF-14 implementado).** Link público com `?canal=instagram`
-  grava o canal no Compromisso criado e a aba Pendentes mostra o badge
-  correspondente; link sem `?canal=` continua funcionando normalmente,
-  gravando canal vazio/OUTRO.
-- **CA-09.** Nenhuma regressão nos fluxos já existentes do agendamento
-  público (`AgendaDisponibilidadePublicaView`/`AgendamentoPublicoView`) —
-  continuam calculando vaga corretamente após a centralização em
-  `contar_ocupacao` (RF-09).
-- **CA-10.** `makemigrations --check --dry-run` limpo (0 pendências) após
-  as 3 migrations do RF-01/RF-02 (+ a de `canal`, se aplicável).
-- **CA-11.** 100% dos testes existentes do módulo `agendamento` e `rh`
-  continuam passando (0 regressão), mais os testes novos listados na
-  seção 5.6.
+Aproveitar os 6 casos do backup (
+`/root/backups/uidcore-descartado-0911-20261207-novos.tgz`) **tal como
+estão** — já cobrem RF01/RF02/RF03 para Cliente/Fornecedor/Acionista — e
+adicionar o 7º caso exigido pelo pedido (item 4) cobrindo RH:
+
+```
+1. test_cliente_pf_cpf_mascarado        — CPF '529.982.247-25' → salva '52998224725'
+2. test_cliente_pj_cnpj_mascarado       — CNPJ '11.222.333/0001-81' → salva '11222333000181'
+3. test_cpf_invalido_recusado_com_mensagem — dígito verificador errado → 400, msg "inválido" em cpf
+4. test_cpf_vazio_continua_aceito       — cpf='' → 201
+5. test_acionista_cpf_mascarado         — CPF mascarado em AcionistaCliente → salva sem máscara
+6. test_fornecedor_cnpj_mascarado       — CNPJ mascarado em Fornecedor → salva sem máscara
+7. test_colaborador_cpf_mascarado (NOVO) — CPF mascarado em Colaborador (POST /api/v1/rh/colaboradores/
+   ou endpoint equivalente — Forge confirma a rota exata em rh/urls.py) → 201, salva só dígitos
+```
+
+Caso 7, no mesmo estilo dos demais:
+```python
+def test_colaborador_cpf_mascarado(self):
+    r = self.api.post('/api/v1/rh/colaboradores/', {
+        'nome': 'Novo Colaborador', 'cpf': CPF_OK, 'regime': 'CLT',
+    }, format='json')
+    self.assertEqual(r.status_code, 201, r.data)
+    self.assertEqual(Colaborador.objects.get(pk=r.data['id']).cpf, '52998224725')
+```
+
+> Recomendação (não bloqueante): acrescentar um 8º caso cobrindo RN-04
+> diretamente — dois POSTs de `Cliente` com `documento=''` em sequência
+> devem retornar 201 nos dois (hoje colidiria em `''` se o mixin não
+> convertesse para `None`). O backup não tem esse caso porque a lacuna
+> RN-04 não existia na versão dele.
+
+**Descartar, não commitar:** `backend/test_whitelist_pdv.py` (vem no
+mesmo `.tgz`, fora do escopo desta Manutenção #95).
 
 ---
 
-## 7. Fora do Escopo
+## 8. Fora do escopo (Won't, nesta Manutenção)
 
-- Qualquer tela de RH (CRUD de Colaborador em si) — só o uso de leitura
-  para popular o dropdown de Profissional.
-- Qualquer mudança em `Colaborador.usuario` (continua como está).
-- Dashboard/relatório agregando agendamentos por canal (RF-14 só grava e
-  exibe por linha, não cria relatório novo).
-- Qualquer mudança no fluxo de autenticação/perfil PROFISSIONAL além da
-  correção pontual do `get_queryset` (RF-05) — já é comportamento
-  existente da Manutenção #63, só ajustado para continuar funcionando com
-  a troca de FK.
+```
+- Qualquer mudança em frontend/tela de cadastro (a tela já envia a máscara
+  certa — RF da Manutenção é só o backend aceitar).
+- Qualquer mudança no formato de EXIBIÇÃO do documento (a API continua
+  devolvendo só dígitos; reaplicar máscara na tela é responsabilidade do
+  Loom, se for pedido separadamente).
+- backend/test_whitelist_pdv.py e qualquer coisa relacionada a PDV/whitelist.
+```
+
+## 9. Riscos / dependências
+
+```
+- Risco principal já identificado e endereçado: RN-04 (ver seção 3) — se
+  o Forge aplicar o mixin do backup literalmente (hardcoded em 'documento')
+  em vez da versão genérica desta especificação (self.fields[campo].allow_null),
+  Colaborador.cpf vazio duplicado quebra com IntegrityError em produção.
+- MRO: DocumentoSemMascaraMixin precisa vir ANTES de AuditFieldsMixin e de
+  serializers.ModelSerializer na lista de herança — checar isso em code
+  review do Sentinel, não só rodar os testes felizes.
+- Sem migration — nenhum model muda, só serializers. Nenhuma reconstrução
+  de dado histórico necessária (o bug sempre IMPEDIU o salvamento mascarado;
+  não existe registro em produção salvo errado por causa dele).
+```
 
 ---
 
-## 8. Observações para o Blueprint/Brush (se aplicável)
+## 10. Passagem de bastão
 
-Esta é uma manutenção de módulo já existente (sem tela nova de ponta a
-ponta) — não requer novo design_system nem ADR de arquitetura. Loom deve
-seguir os tokens/componentes já usados em `Agendamento.jsx` (`Select`,
-`Input`, `Button`, paleta navy/violet) sem introduzir padrão visual novo.
-
----
-
-ANALISTA CONCLUIDO
+```
+✅ Especificação concluída — UidCore, Manutenção #95 (hotfix)
+   tipo: bug (validação de API)
+   RFs: 3 | RNs: 4 (1 achado nesta análise — RN-04, não estava no pedido original)
+   Arquivos afetados: backend/common/serializers.py (novo mixin),
+     backend/clientes/serializers.py, backend/fornecedores/serializers.py,
+     backend/rh/serializers.py, backend/common/test_documento_mascara.py (novo)
+   Backup de referência: parcialmente aproveitável — ver seção 2 e 3 para o
+     que NÃO deve ser copiado às cegas.
+➡️  Planner: rotear para Forge com esta especificação. Sem Loom (não há
+    mudança de frontend). Sentinel deve conferir especificamente a RN-04
+    (documento/cpf vazio duplicado não deve quebrar com IntegrityError) e
+    a ordem do MRO dos mixins, além dos 7 testes unitários.
+```

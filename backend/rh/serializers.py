@@ -1,6 +1,6 @@
 from rest_framework import serializers
 
-from common.serializers import AuditFieldsMixin
+from common.serializers import AuditFieldsMixin, DocumentoSemMascaraMixin
 
 from .models import Cargo, Colaborador, FolhaPagamento, RegistroFerias
 
@@ -14,7 +14,7 @@ class CargoSerializer(AuditFieldsMixin, serializers.ModelSerializer):
         read_only_fields = ['id', 'created_at']
 
 
-class ColaboradorSerializer(AuditFieldsMixin, serializers.ModelSerializer):
+class ColaboradorSerializer(DocumentoSemMascaraMixin, AuditFieldsMixin, serializers.ModelSerializer):
     id           = serializers.IntegerField(source='pk', read_only=True)
     cargo_nome   = serializers.CharField(source='cargo.nome', read_only=True)
     regime_label = serializers.CharField(source='get_regime_display', read_only=True)

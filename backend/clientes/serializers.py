@@ -1,6 +1,5 @@
-import re
 from rest_framework import serializers
-from common.serializers import AuditFieldsMixin
+from common.serializers import AuditFieldsMixin, DocumentoSemMascaraMixin
 from .models import AcionistaCliente, Cliente, HistoricoCliente
 
 
@@ -13,7 +12,7 @@ class HistoricoClienteSerializer(serializers.ModelSerializer):
         read_only_fields = ['created_at']
 
 
-class AcionistaClienteSerializer(serializers.ModelSerializer):
+class AcionistaClienteSerializer(DocumentoSemMascaraMixin, serializers.ModelSerializer):
     id = serializers.IntegerField(source='pk', read_only=True)
 
     class Meta:
@@ -22,7 +21,7 @@ class AcionistaClienteSerializer(serializers.ModelSerializer):
         read_only_fields = ['created_at']
 
 
-class ClienteSerializer(AuditFieldsMixin, serializers.ModelSerializer):
+class ClienteSerializer(DocumentoSemMascaraMixin, AuditFieldsMixin, serializers.ModelSerializer):
     id = serializers.IntegerField(source='pk', read_only=True)
     historico = HistoricoClienteSerializer(many=True, read_only=True)
     acionistas = AcionistaClienteSerializer(many=True, read_only=True)
@@ -49,10 +48,7 @@ class ClienteSerializer(AuditFieldsMixin, serializers.ModelSerializer):
             'created_at', 'updated_at',
             'anonimizado', 'anonimizado_em',
         ]
-
-    def validate_documento(self, value):
-        if value == '':
-            return None
-        if value:
-            value = re.sub(r'\D', '', value)
-        return value
+    # validate_documento REMOVIDO — RN-04 (vazio→None para campo null=True)
+    # agora é genérico em DocumentoSemMascaraMixin; dígito verificador de
+    # documento já vem do validator do model (PessoaBase.documento,
+    # validators=[validar_documento]), que o ModelSerializer herda sozinho.

@@ -1,10 +1,9 @@
-import re
 from rest_framework import serializers
-from common.serializers import AuditFieldsMixin
+from common.serializers import AuditFieldsMixin, DocumentoSemMascaraMixin
 from .models import AcionistaFornecedor, Fornecedor
 
 
-class AcionistaFornecedorSerializer(serializers.ModelSerializer):
+class AcionistaFornecedorSerializer(DocumentoSemMascaraMixin, serializers.ModelSerializer):
     id = serializers.IntegerField(source='pk', read_only=True)
 
     class Meta:
@@ -13,7 +12,7 @@ class AcionistaFornecedorSerializer(serializers.ModelSerializer):
         read_only_fields = ['created_at']
 
 
-class FornecedorSerializer(AuditFieldsMixin, serializers.ModelSerializer):
+class FornecedorSerializer(DocumentoSemMascaraMixin, AuditFieldsMixin, serializers.ModelSerializer):
     id = serializers.IntegerField(source='pk', read_only=True)
     acionistas = AcionistaFornecedorSerializer(many=True, read_only=True)
     categoria_display = serializers.CharField(source='get_categoria_display', read_only=True)
@@ -33,10 +32,4 @@ class FornecedorSerializer(AuditFieldsMixin, serializers.ModelSerializer):
             'acionistas',
         ]
         read_only_fields = ['created_at', 'updated_at']
-
-    def validate_documento(self, value):
-        if value == '':
-            return None
-        if value:
-            value = re.sub(r'\D', '', value)
-        return value
+    # validate_documento REMOVIDO — mesma razão de clientes/serializers.py
