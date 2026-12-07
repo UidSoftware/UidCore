@@ -194,7 +194,7 @@ class ColaboradorCriarUsuarioAPITest(APITestCase):
     @patch('accounts.services.enviar_email_sistema')
     def test_criar_com_acesso_por_admin_ok(self, mock_enviar):
         self.client.force_authenticate(self.admin)
-        resp = self.client.post('/api/v1/rh/colaboradores/', self._payload('90011122233'), format='json')
+        resp = self.client.post('/api/v1/rh/colaboradores/', self._payload('52998224725'), format='json')
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
         self.assertTrue(resp.data['tem_acesso'])
         self.assertEqual(resp.data['usuario_email'], 'fulano.44@teste.com')
@@ -244,7 +244,7 @@ class ColaboradorCriarUsuarioAPITest(APITestCase):
         self.client.force_authenticate(self.admin)
 
         resp = self.client.post('/api/v1/rh/colaboradores/', self._payload(
-            '90055566677', criar_usuario='false',
+            '71428793860', criar_usuario='false',
         ), format='json')
 
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
@@ -345,7 +345,7 @@ class ColaboradorCriarUsuarioTemAcessoTotalAPITest(APITestCase):
     @patch('accounts.services.enviar_email_sistema')
     def test_admin_via_perfil_sem_is_staff_consegue_criar_acesso(self, mock_enviar):
         self.client.force_authenticate(self.admin_via_perfil)
-        resp = self.client.post('/api/v1/rh/colaboradores/', self._payload('90077788800'), format='json')
+        resp = self.client.post('/api/v1/rh/colaboradores/', self._payload('11144477735'), format='json')
         self.assertEqual(resp.status_code, status.HTTP_201_CREATED, resp.content)
         self.assertTrue(resp.data['tem_acesso'])
 
