@@ -4,6 +4,13 @@
 
 body {
   font-family: 'Plus Jakarta Sans', sans-serif;
+  /* Texto sem cor própria herda daqui — sem isso caía no preto padrão do
+     navegador e sumia no fundo navy do tema escuro (22/12/2026). */
+  color: #111827; /* gray-900 */
+}
+
+html.dark body {
+  color: #e2e8f0; /* slate-200 */
 }
 
 /* Fix select options no Linux Chrome/Opera — sem isso a cor é ignorada */
