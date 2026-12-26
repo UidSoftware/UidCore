@@ -4,6 +4,10 @@
 > NÃO é carregado automaticamente: consultar só quando precisar do
 > contexto de uma Manutenção antiga (`grep -n "#<N>" HISTORICO.md`).
 
+### [2026-12-22] — Cor de texto padrão no body (fora da esteira, autorização do Luiz)
+- Commit: ebe6bc0 · CI ✅
+- `body` não tinha cor de texto: todo texto sem classe ficava preto no tema escuro. Achado no LifeStyle (herdado daqui); agora gray-900 no claro e slate-200 no escuro. Validado no LifeStyle: 302 → 0 textos ilegíveis em 25 telas.
+
 ### [2026-12-07] — Manutenção #95 — CPF/CNPJ com máscara aceitos pela API (clientes, fornecedores, RH)
 - Commits: `0045689` (feat: `DocumentoSemMascaraMixin`) + `96c9a03` (fix: CPFs válidos nos testes de `rh/tests.py`) · URL: https://uidcore.uidsoftware.com.br/ · Sentinel: APROVADO (679/679 testes, 8/8 critérios, 2ª rodada — 1ª reprovou por 3 fixtures de CPF inválido em `rh/tests.py`, corrigido e revalidado)
 - O que mudou: novo `DocumentoSemMascaraMixin` (`common/serializers.py`) tira máscara em `to_internal_value` (antes do `max_length` do DRF rodar) e valida dígito verificador; aplicado em `ClienteSerializer`/`AcionistaClienteSerializer`, `FornecedorSerializer`/`AcionistaFornecedorSerializer` e `ColaboradorSerializer` (RH); `validate_documento` duplicado removido dos serializers de clientes/fornecedores
